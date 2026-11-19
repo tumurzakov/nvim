@@ -26,6 +26,15 @@ vim.o.foldmethod = "expr"
 vim.o.foldexpr = "v:lua.vim.lsp.foldexpr()"
 vim.o.foldlevel = 99
 
+-- Markdown has no LSP here, so fold by headings via treesitter (each section
+-- folds down to its heading; nested headings nest the folds).
+vim.api.nvim_create_autocmd("FileType", {
+  pattern = "markdown",
+  callback = function()
+    vim.wo[0][0].foldexpr = "v:lua.vim.treesitter.foldexpr()"
+  end,
+})
+
 -- Use bash on Windows (MSYS2/Git Bash) so :terminal and chansend work correctly
 if vim.fn.has("win32") == 1 then
   vim.o.shell = "bash"
