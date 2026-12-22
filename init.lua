@@ -19,13 +19,10 @@ require("lazy").setup("plugins")
 -- Startup cheatsheet (shown when no files given)
 require("config.help").setup()
 
--- :Agenda command
-require("config.agenda").setup()
-
 -- Voice dictation (Vosk)
 require("config.dictation")
 
--- :ReviewMR <gitlab-mr-url> — fetch a peer MR's head and open gR vs develop
+-- :ReviewMR <gitlab-mr-url> — open a peer MR in gR with the web's diff
 require("config.review_mr")
 require("config.review_findings").setup()
 

@@ -8,16 +8,15 @@ local M = {}
 local vim_text = [[
  Keybindings (Leader = \)
 
- FILES            LSP                  AI (CodeCompanion)
- \e   Explorer    gd  Definition       C-l  Chat / paste sel
- \tt  NvimTree    gr  References       C-k  Explain (hover)
- ±/~  Tree focus  gi  Implementation   A-l  Toggle chat
- \ff  Find files  K   Hover info       \ci  Rewrite (visual)
- \fg  Live grep   \rn Rename           \cc  Chat
- \fb  Buffers     \ca Code action      \cm  Commit message
- \fh  Help tags   \f  Format           \ca  Actions (visual)
- F9   Aerial                           \cq  Review Q (visual)
-                                       /diff in chat: insert git diff
+ FILES            LSP                  AI (agent CLI)
+ \e   Explorer    gd  Definition       C-k  Ask about selection /
+ \tt  NvimTree    gr  References            cursor spot (float)
+ ±/~  Tree focus  gi  Implementation
+ \ff  Find files  K   Hover info
+ \fg  Live grep   \rn Rename
+ \fb  Buffers     \ca Code action
+ \fh  Help tags   \f  Format
+ F9   Aerial
 
  TERMINAL (C-b prefix)                 PYTHON & TESTING
  C-b n/p  Next/prev tab                \ta  Pytest all
@@ -35,7 +34,7 @@ local vim_text = [[
                   F10  Dictate (voice → text)
 
  GIT & REVIEW
- gR   Patch review (J/K=file U/D=commit a/b=commit range T=range⇄branch r=run e=edit
+ gR   Patch review (J/K=file U/D=commit a/b=commit range T=range⇄branch e=edit
       c=commit A=amend P=push B=rebase X=revert gJ=jira ]q/[q=nav zM/zR=fold)
  :ReviewMR <gitlab-mr-url>  fetch peer MR → gR, same diff as web  (gJ=view Jira ticket)
  \gc  Close review view
@@ -49,9 +48,8 @@ local vim_text = [[
 
  EDITING          COMPLETION (insert)  COMMANDS
  jk  Leave insert C-Space Trigger      :ReloadConfig
- y  →clip (v)     Enter   Confirm      :CC  CodeCompanion
-                  C-e     Abort        :Agenda [date]
-                                       :Cheatsheet]]
+ y  →clip (v)     Enter   Confirm      :Cheatsheet
+                  C-e     Abort]]
 
 local vim_general_text = [[
  Vim — high-leverage moves
@@ -146,18 +144,18 @@ local plugins_text = [==[
                                       C-]  set root to folder under cursor
                                       -  root up · CR/o open · BS fold node
 
- TROUBLE (diagnostics)                 CODECOMPANION (AI)
- \xx \xX  Workspace / buffer diag      C-l  Chat with selection
- \xs      Symbols                      C-k  Short explain (hover window)
- \xl      LSP refs / definitions       A-l / ¬   Toggle chat
- \xQ \xL  Quickfix / location list     \cc Chat  ·  \ci Rewrite (visual)
- [x  ]x   Prev / next item             \cm Commit  ·  \ca Actions (visual)
-                                       \cq  Review question (visual)
+ TROUBLE (diagnostics)                 AI (agent CLI)
+ \xx \xX  Workspace / buffer diag      C-k  Ask about the selection or
+ \xs      Symbols                           cursor spot; answer in a float
+ \xl      LSP refs / definitions            (q / Esc closes, stops agent)
+ \xQ \xL  Quickfix / location list
+ [x  ]x   Prev / next item
+
  GIT                                   OUTLINE / HISTORY
  :Git  :G   Fugitive status & cmds     F9   Aerial symbol outline
  gR  patch review  ·  \gc  close       F5   Undotree
- gitsigns: gutter signs (no maps)      :MCPHub   MCP server dashboard
- :Gitsigns stage_hunk / blame_line     :Telescope projects   projects
+ gitsigns: gutter signs (no maps)      :Telescope projects   projects
+ :Gitsigns stage_hunk / blame_line
 
  MARKDOWN                              EDITING (see Code tab for detail)
  \mm  Live HTML server (\ms stop)      ys ds cs   surround

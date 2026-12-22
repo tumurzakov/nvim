@@ -25,24 +25,6 @@ function M.map_line(linemap, lnum)
   return best_row or 1
 end
 
--- Annotate a unified diff with new-file line numbers (added/context lines get an
--- "N<TAB>" prefix) so an LLM checker copies the number instead of counting lines.
-function M.numbered_diff(diff)
-  local out, newln = {}, nil
-  for _, line in ipairs(vim.split(diff, "\n", { plain = true })) do
-    local h = line:match("^@@ %-%d+,?%d* %+(%d+)")
-    if h then
-      newln = tonumber(h); out[#out + 1] = line
-    elseif newln and not line:match("^%+%+%+") and not line:match("^%-%-%-")
-        and (line:sub(1, 1) == "+" or line:sub(1, 1) == " ") then
-      out[#out + 1] = ("%d\t%s"):format(newln, line); newln = newln + 1
-    else
-      out[#out + 1] = line
-    end
-  end
-  return table.concat(out, "\n")
-end
-
 -- Scan `git diff -U0 left [right] -- path` into hunks:
 --   { nl, nc, removed = {lines}, adds = count }, nl/nc from the NEW side.
 -- `right` nil ⇒ the working tree (live view); a commit sha ⇒ that checkpoint.

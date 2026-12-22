@@ -17,6 +17,46 @@ function M.run(root, args)
   return vim.v.shell_error == 0, out
 end
 
+-- Run a git command that talks to the network, bounded in time and never
+-- interactive. `vim.fn.systemlist` hands the child nvim's stdin and waits
+-- forever, so an unreachable remote (VPN down, port 22 filtered) parked the whole
+-- editor on ssh's ~75s default TCP timeout per attempt with Ctrl+C the only way
+-- out, and a credential prompt blocked outright.
+--
+-- Returns ok, output lines, err — err being "timed out" or git's first stderr
+-- line, so the caller can say why it is carrying on without the remote.
+function M.run_net(root, args, opts)
+  opts = opts or {}
+  local timeout = opts.timeout or settings.get("git_net_timeout_ms", 10000)
+  local cmd = { "git", "-C", root }
+  vim.list_extend(cmd, args)
+
+  -- vim.system extends the parent environment rather than replacing it, so these
+  -- only add the non-interactive guards. ssh gets a connect timeout of its own,
+  -- well inside the wall clock, so a dead host yields a real error message
+  -- instead of being SIGKILLed mid-handshake — unless the user pins their own
+  -- GIT_SSH_COMMAND (a specific key, say), which we must not override.
+  local env = {
+    GIT_TERMINAL_PROMPT = "0",
+    SSH_ASKPASS_REQUIRE = "never",
+  }
+  if not os.getenv("GIT_SSH_COMMAND") then
+    -- Connect timeout well under the wall clock, and capped: reaching a live
+    -- host takes well under a second, so this only sets how long an unreachable
+    -- one costs, while a slow but working fetch still gets the full wall clock.
+    env.GIT_SSH_COMMAND = ("ssh -oBatchMode=yes -oConnectTimeout=%d")
+      :format(math.max(2, math.min(5, math.floor(timeout / 3000))))
+  end
+
+  local res = vim.system(cmd, { text = true, env = env }):wait(timeout)
+  if res.code == 0 then
+    return true, vim.split(res.stdout or "", "\n", { trimempty = true }), nil
+  end
+  local err = (res.code == 124) and ("timed out after " .. math.floor(timeout / 1000) .. "s")
+    or vim.trim((vim.split(res.stderr or "", "\n", { trimempty = true })[1]) or "git failed")
+  return false, {}, err
+end
+
 -- The remote to fetch/push against. Configurable via settings_local.git_remote.
 function M.remote()
   return settings.remote()
@@ -82,6 +122,17 @@ function M.upstream_status(root)
   if not name then return { has_upstream = false } end
   local behind, ahead = M.ahead_behind(root, "@{u}...HEAD")
   return { has_upstream = true, name = name, behind = behind, ahead = ahead }
+end
+
+-- How many commits `head` is behind its target branch — GitLab's "source branch is
+-- N commits behind the target branch". Counts against <remote>/<base> when it
+-- exists, since the local base can lag it. No network: as fresh as the last fetch.
+function M.behind_base(root, base, head)
+  local remote = M.remote()
+  local ref = "refs/remotes/" .. remote .. "/" .. base:gsub("^" .. vim.pesc(remote) .. "/", "")
+  if not M.run(root, { "rev-parse", "--verify", "--quiet", ref }) then ref = base end
+  local ok, out = M.run(root, { "rev-list", "--count", (head or "HEAD") .. ".." .. ref })
+  return ok and tonumber(out[1]) or 0
 end
 
 -- Resolve the diffing base ref: try git_base_branch, then main/master/develop and

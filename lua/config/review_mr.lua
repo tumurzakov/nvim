@@ -2,10 +2,10 @@
 --
 -- Paste a GitLab merge-request URL (e.g.
 --   https://eu.git.epam.com/group/project/-/merge_requests/34 )
--- and it fetches the MR's head from origin (tokenless, via GitLab's
--- refs/merge-requests/<iid>/head), checks it out as a local `mr-<iid>` branch,
--- then opens the gR review view — which fetches the base and diffs against the
--- remote's copy (origin/develop), so a stale local develop can't skew the review.
+-- and it fetches the MR from origin (tokenless, via GitLab's
+-- refs/merge-requests/<iid>/{head,merge}), checks out GitLab's merge of it in a
+-- throwaway worktree, then opens the gR review view — so the files and diffs are
+-- the ones the MR's Changes tab shows against the target's HEAD.
 local M = {}
 
 -- host, "group/sub/project", iid  ← from a full MR URL; or nil,nil,iid for a bare number.
@@ -26,6 +26,16 @@ end
 
 local function repo_root()
   return G.root(G.buf_dir())
+end
+
+-- The merge GitLab diffs for the MR's Changes tab. nil when the ref is missing
+-- (conflicts) or was built from an older head than `head`.
+local function merge_ref(root, iid, head)
+  if not git(root, { "fetch", remote_name(), ("merge-requests/%d/merge"):format(iid) }) then
+    return nil
+  end
+  local ok, out = git(root, { "rev-parse", "FETCH_HEAD", "FETCH_HEAD^2" })
+  return ok and out[2] == head and out[1] or nil
 end
 
 -- Throwaway review worktrees: removed when the review closes, and on nvim exit.
@@ -137,7 +147,8 @@ function M.review(arg)
 
   -- Fetch the MR head, check it out in a throwaway detached worktree, and open
   -- the review. `label` is the branch/ticket shown as the review's head.
-  local function proceed(label)
+  local function proceed(label, target)
+    local review_base = target and (remote_name() .. "/" .. target) or remote_base
     vim.notify(("ReviewMR: fetching merge request !%d ..."):format(iid), vim.log.levels.INFO)
     -- fetch the MR head (GitLab exposes it at refs/merge-requests/<iid>/head)
     local ok_f, out_f = git(root, { "fetch", remote_name(), ("merge-requests/%d/head"):format(iid) })
@@ -152,9 +163,15 @@ function M.review(arg)
     end
     sha = sha[1]
 
+    local merged = merge_ref(root, iid, sha)
+    if not merged then
+      vim.notify(("ReviewMR: no current merge ref for !%d — diffing the head from its merge base, "
+        .. "which can differ from the web"):format(iid), vim.log.levels.WARN)
+    end
+
     -- throwaway detached worktree so the user's real folder / branch is untouched
     local wtdir = vim.fn.tempname()
-    local ok_w, out_w = git(root, { "worktree", "add", "--detach", wtdir, sha })
+    local ok_w, out_w = git(root, { "worktree", "add", "--detach", wtdir, merged or sha })
     if not ok_w then
       vim.notify("ReviewMR: worktree add failed:\n" .. table.concat(out_w, "\n"), vim.log.levels.ERROR)
       return
@@ -164,11 +181,12 @@ function M.review(arg)
     -- Each MR review opens in its own tab (gR supports several at once).
     require("config.review_view").open(wtdir, {
       head_label = label,
-      base = remote_base,
+      base = review_base,
       mr_iid = iid,   -- the GitLab MR number this review was opened from
+      mr_head = sha,
       on_close = function() untrack_worktree(root, wtdir) end,
     })
-    vim.notify(("ReviewMR: reviewing !%d (%s) vs %s — working folder untouched"):format(iid, label, remote_base or "default base"),
+    vim.notify(("ReviewMR: reviewing !%d (%s) vs %s — working folder untouched"):format(iid, label, review_base or "default base"),
       vim.log.levels.INFO)
   end
 
@@ -193,13 +211,13 @@ function M.review(arg)
       label = "mr-" .. iid
       if err then vim.notify("ReviewMR: GitLab lookup skipped (" .. err .. ")", vim.log.levels.INFO) end
     end
-    proceed(label)
+    proceed(label, mr and mr.target_branch ~= "" and mr.target_branch or nil)
   end)
 end
 
 vim.api.nvim_create_user_command("ReviewMR", function(o) M.review(o.args) end, {
   nargs = "?",
-  desc = "Review a GitLab MR by URL/number (fetch MR head, gR vs origin/develop)",
+  desc = "Review a GitLab MR by URL/number (gR on GitLab's merge, same diff as the web)",
 })
 
 return M

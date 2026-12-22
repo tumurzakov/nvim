@@ -1,7 +1,6 @@
 -- agent_runner: spawn an external process and stream its stdout line-by-line.
--- Used by config/review_view.lua to run review "checkers" (AI agents or linters)
--- that print `LOC: <file>:<line> <msg>` lines. Applies the CLAUDECODE="" fix and
--- partial-line buffering for streamed stdout.
+-- Used by config.ask (<C-k>) and config.review_commit (gR commit message) to run
+-- the agent CLI. Handles partial-line buffering for streamed stdout.
 local M = {}
 
 -- M.run_cmd(cmd, opts)
@@ -12,6 +11,7 @@ local M = {}
 --   opts.on_line(line) called once per complete stdout line
 --   opts.on_exit(code, stderr)  called when the job exits (stderr is a string)
 --   opts.label         short scope name for heartbeat notifications
+--   opts.quiet         no heartbeat notifications (the caller shows progress itself)
 -- Returns the job id (>0) on success, or nil after notifying on failure.
 function M.run_cmd(cmd, opts)
   opts = opts or {}
@@ -33,12 +33,13 @@ function M.run_cmd(cmd, opts)
     for _, line in ipairs(lines) do on_line(line) end
   end
 
-  local label = opts.label or "checker"
+  local label = opts.label or "agent"
   local start_ms = vim.uv.now()
   local heartbeat = vim.uv.new_timer()
   heartbeat:start(5000, 5000, vim.schedule_wrap(function()
+    if opts.quiet then return end
     local secs = math.floor((vim.uv.now() - start_ms) / 1000)
-    vim.notify("checker: " .. label .. " (" .. secs .. "s)...", vim.log.levels.INFO)
+    vim.notify("agent: " .. label .. " (" .. secs .. "s)...", vim.log.levels.INFO)
   end))
 
   local stderr_buf = {}

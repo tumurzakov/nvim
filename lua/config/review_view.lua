@@ -8,19 +8,16 @@
 -- `a`/`b` (or <S-Up>/<S-Down>) mark two of them to review just that inclusive range
 -- instead of the whole branch — `T` flips between the two.
 --
--- Pressing `r` on a file runs the `claude` agent review on that one file. Findings
--- (LOC: <file>:<line> <msg>) are mapped from new-file line numbers onto rows of the
--- unified diff buffer, then published as quickfix entries that reference the diff
--- buffer itself — so :cnext/:cprev (and ]q/[q) navigate WITHIN the red/green screen
--- instead of jumping to the plain source file. Findings also show as inline
--- diagnostics + signs on the flagged rows.
+-- Findings recorded by a review that ran elsewhere (config.review_findings) are
+-- mapped from new-file line numbers onto rows of the diff buffer and published as
+-- quickfix entries that reference the diff buffer itself — so :cnext/:cprev (and
+-- ]q/[q) navigate WITHIN the red/green screen instead of jumping to the plain
+-- source file. They also show as inline diagnostics + signs on the flagged rows.
 --
--- Reuses: config.review_context (diff / commit subjects), config.agent_runner
--- (claude streaming), and settings_local.diff_review (claude_command/model/env).
+-- Reuses: config.review_context (diff / commit subjects).
 
 local M = {}
 
-local MAX_DIFF_CHARS = 16000
 local NS = vim.api.nvim_create_namespace("review_view")          -- diagnostics
 local HL_NS = vim.api.nvim_create_namespace("review_view_hl")    -- +/- line backgrounds
 local SIDE_NS = vim.api.nvim_create_namespace("review_view_side") -- sidebar headers/counts
@@ -55,27 +52,6 @@ vim.api.nvim_create_autocmd("ColorScheme", {
   callback = ensure_hl,
 })
 
-local REVIEW_PROMPT = [[Review this diff for bugs, type errors, logic errors, security issues.
-First infer the change's intent from the commit subjects and the diff itself. Then
-interrogate the motivation behind each change: does it actually advance that intent,
-or is it incidental? Flag changes that don't matter — no observable effect on behavior,
-output, or correctness; churn that could be dropped with no loss; speculative handling
-for cases that cannot occur here; or complexity added for a problem the code doesn't have.
-Also flag any added/changed line that does not serve the change's purpose — dead code,
-unused variables, redundant reimplementations of existing helpers, gratuitous refactors,
-or edits unrelated to the task.
-Also check comments: flag any that are inaccurate or misleading about what the code actually does,
-contain outdated history or change-log notes that belong in git commit messages instead,
-or describe unrelated concerns irrelevant to the surrounding block.
-Also check that every added/changed comment is compact and precise: flag comments that are
-verbose, over-explain the obvious, restate the code, or could be cut to one tight line.
-Each added/context line in the diff is prefixed with its line number and a TAB
-(e.g. "188\t+ ..."). Use that exact prefixed number as <line_number> — do not
-count lines yourself. Only report on lines that have a number.
-For each issue output exactly ONE line:
-LOC: <file_path>:<line_number> <brief description>
-After all issues: one-sentence summary. No other text.]]
-
 -- Any number of reviews can be open at once, one per tabpage. `reviews` maps a
 -- tabpage id to its state; `S` is whichever review tab is currently active. sync()
 -- refreshes `S` from the current tabpage at each entry point, so all the S.*
@@ -88,8 +64,8 @@ local function sync()
   return S
 end
 
--- Is `st` still an open review? Guards late async checker callbacks whose review
--- may have been closed (or which fire while a different tab is active).
+-- Is `st` still an open review? Guards late callbacks whose review may have been
+-- closed (or which fire while a different tab is active).
 local function is_live(st)
   for _, r in pairs(reviews) do if r == st then return true end end
   return false
@@ -122,7 +98,7 @@ vim.api.nvim_create_autocmd("TabEnter", {
     local st = reviews[vim.api.nvim_get_current_tabpage()]
     if st then
       S = st
-      vim.fn.setqflist({}, "r", { title = "Review checkers", items = st.items or {} })
+      vim.fn.setqflist({}, "r", { title = "Review findings", items = st.items or {} })
     end
   end,
 })
@@ -133,11 +109,82 @@ local G = require("config.git")
 local git, remote_name, upstream_status, resolve_base, repo_name, name_set =
   G.run, G.remote, G.upstream_status, G.resolve_base, G.repo_name, G.name_set
 
+-- Base picked with gB, per repo root, for the rest of the session — so reopening gR
+-- in that repo keeps reviewing against it instead of falling back to develop.
+local base_override = {}
+
+-- Fetch every remote branch, so the push/pull and behind-base counts are current
+-- and the review is against the latest develop. Best-effort and bounded: with the
+-- remote unreachable it gives up quickly and reviews against the local base, saying
+-- so — a slightly stale base beats an editor you have to Ctrl+C.
+local function refresh_base(root, base)
+  local remote = remote_name()
+  local branch = base:gsub("^" .. remote .. "/", "")
+  local ok, _, err = G.run_net(root, { "fetch", remote })
+  if not ok then
+    vim.notify(("review_view: %s unreachable (%s) — reviewing against your local %s, counts may be stale")
+      :format(remote, err, base), vim.log.levels.WARN)
+    return
+  end
+  -- fast-forward the local branch ref too, from the ref just fetched (no network;
+  -- git skips it if <base> is checked out)
+  git(root, { "fetch", ".", ("refs/remotes/%s/%s:refs/heads/%s"):format(remote, branch, branch) })
+end
+
+-- The sha the pushed-vs-unpushed colouring measures from — lines changed since it
+-- get the vivid shades. @{u} when the branch tracks one; else <remote>/<branch>
+-- when it was pushed without setting an upstream; else HEAD, for a branch never
+-- pushed (or a detached HEAD): only uncommitted edits are then vivid, rather than
+-- nothing at all. nil only if even HEAD won't resolve (an empty repo).
+local function pushed_ref_for(root)
+  local okb, br = git(root, { "symbolic-ref", "--quiet", "--short", "HEAD" })
+  local branch = okb and br[1] ~= "" and br[1] or nil
+  local refs = { "@{u}" }
+  if branch then refs[#refs + 1] = remote_name() .. "/" .. branch end
+  refs[#refs + 1] = "HEAD"
+  for _, ref in ipairs(refs) do
+    local ok, out = git(root, { "rev-parse", "--verify", "--quiet", ref .. "^{commit}" })
+    if ok and out[1] and out[1] ~= "" then return out[1] end
+  end
+  return nil
+end
+
+-- Line count for an untracked file, the way git reports it as added lines for a
+-- new one: every line counts, including a last one with no trailing newline.
+-- Returns nil for a binary file (a NUL byte in the first 8k — git's own test),
+-- which has no line count. Read in chunks, so a huge file costs no more memory
+-- than one chunk. Counting here rather than shelling out keeps a repo with many
+-- untracked files from paying a git process per file on every refresh.
+local function count_lines(path)
+  local f = io.open(path, "rb")
+  if not f then return 0 end
+  local lines, last, first = 0, nil, true
+  while true do
+    local chunk = f:read(65536)
+    if not chunk or chunk == "" then break end
+    if first and chunk:sub(1, 8000):find("\0", 1, true) then f:close(); return nil end
+    first = false
+    local _, n = chunk:gsub("\n", "")
+    lines, last = lines + n, chunk:sub(-1)
+  end
+  f:close()
+  if last and last ~= "\n" then lines = lines + 1 end
+  return lines
+end
+
+-- Vim stores a NUL byte as NL, so binary content lands as a newline inside an item.
+local function has_nul(lines)
+  for _, line in ipairs(lines or {}) do
+    if line:find("\n", 1, true) then return true end
+  end
+  return false
+end
+
 -- Build the changed-file list over <merge_base>..WORKING-TREE — i.e. committed
 -- feature changes AND uncommitted edits — plus untracked files. Each entry is
 -- tagged committed / dirty / untracked / unpushed so the sidebar can differentiate.
--- `pushed_ref` is the remote feature branch (@{u}) sha, or nil when the branch has
--- no upstream — then nothing is "pushed" so the distinction is skipped.
+-- `pushed_ref` is the sha from pushed_ref_for (@{u}, <remote>/<branch>, else HEAD),
+-- or nil only in an empty repo — then the distinction is skipped.
 local function collect_files(root, base, merge_base, head, pushed_ref)
   -- which files have committed changes (base...HEAD) vs uncommitted (vs HEAD)
   local committed = name_set(root, { "diff", "--name-only", base .. "..." .. head })
@@ -188,12 +235,19 @@ local function collect_files(root, base, merge_base, head, pushed_ref)
       seen[path] = true
     end
   end
-  -- untracked files (new, not yet added) — all-added when shown
+  -- Untracked files (new, not yet added) — all-added when shown. `git diff` never
+  -- sees them, so the numstat pass above skipped them and their line counts have
+  -- to be measured here; without it every new file read "+0 -0" however big it was.
   local uok, uout = git(root, { "ls-files", "--others", "--exclude-standard" })
   if uok then
     for _, path in ipairs(uout) do
       if path ~= "" and not seen[path] then
-        files[#files + 1] = { path = path, adds = 0, dels = 0, untracked = true, dirty = true, unpushed = true }
+        local adds = count_lines(root .. "/" .. path)
+        files[#files + 1] = {
+          path = path,
+          adds = adds or 0, dels = 0, binary = adds == nil,
+          untracked = true, dirty = true, unpushed = true,
+        }
         seen[path] = true
       end
     end
@@ -287,7 +341,7 @@ local function range_refs(st)
   local older = hi > 1 and st.commits[hi - 1] or nil
   return {
     lo = lo, hi = hi, n = hi - lo + 1,
-    right = newer and newer.sha or nil,
+    right = newer and newer.sha or (older and st.mr_head) or nil,
     left = older and (older.sha .. "~1") or "HEAD",
     left_label = older and (older.short .. "~1") or "HEAD",
     older_label = older and older.short or "HEAD",     -- oldest INCLUDED checkpoint
@@ -361,6 +415,13 @@ local function render_sidebar(buf, st)
     table.insert(lines, text)
     table.insert(hi, { row = #lines - 1, kind = "line", hl = ehl })
   end
+  -- vs the target branch, as GitLab words it on an MR; like there, silent at 0
+  local behind = st.behind_base or 0
+  if behind > 0 and not st.view_ref and not rng then
+    table.insert(lines, ("↓ %d commit%s behind %s%s"):format(behind, behind == 1 and "" or "s",
+      st.base, st.mr_head and "" or " · B rebase"))
+    table.insert(hi, { row = #lines - 1, kind = "line", hl = "DiagnosticWarn" })
+  end
   if not st.view_ref and not rng then
     table.insert(lines, "↑ unpushed  ● uncommitted  + new")
     -- Only worth a line when it applies: a file back at base but still ≠ HEAD is
@@ -369,7 +430,7 @@ local function render_sidebar(buf, st)
     for _, f in ipairs(st.files) do if f.reverted then any_reverted = true; break end end
     if any_reverted then table.insert(lines, "↺ reverted to base (vs HEAD, uncommitted)") end
   end
-  table.insert(lines, "? help   q quit   R reload   C chat")
+  table.insert(lines, "? help   q quit   R reload")
   table.insert(lines, "")
 
   -- Jira ticket node (selectable): loaded async by load_ticket() on open/refresh.
@@ -554,11 +615,6 @@ local function setup_diff_keymaps(buf)
   vim.keymap.set("n", "]q", function() M.qf_next() end, o)
   vim.keymap.set("n", "[q", function() M.qf_prev() end, o)
   vim.keymap.set("n", "R", function() M.refresh() end, o)
-  vim.keymap.set("n", "C", function() M.codecompanion() end, o)
-  vim.keymap.set("x", "C", function()
-    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
-    M.codecompanion({ visual = true })
-  end, o)
   vim.keymap.set("n", "e", function() M.edit_under_cursor() end, o)
   -- Definition jump via the ctags file (set on the buffer in new_scratch): a target
   -- in a changed file opens in the review, anything else in the real file. g] and
@@ -568,9 +624,10 @@ local function setup_diff_keymaps(buf)
   vim.keymap.set("n", "gd", jump, vim.tbl_extend("force", o, { desc = "Review: go to definition" }))
   vim.keymap.set("n", "]d", jump, vim.tbl_extend("force", o, { desc = "Review: go to definition" }))
   vim.keymap.set("n", "<C-t>", function() M.tag_back() end, vim.tbl_extend("force", o, { desc = "Review: jump back" }))
-  vim.keymap.set("n", "r", function() M.run_checkers_current() end, o)
   vim.keymap.set("n", "P", function() M.push() end, o)
   vim.keymap.set("n", "B", function() M.rebase() end, o)
+  vim.keymap.set("n", "gB", function() M.choose_base() end, o)
+  vim.keymap.set("n", "gS", function() M.choose_head() end, o)
   -- `c` / `A` are free here: the diff buffers are non-modifiable, so the change
   -- and append operators would only ever error.
   vim.keymap.set("n", "c", function() M.commit() end, o)
@@ -585,6 +642,10 @@ local function setup_diff_keymaps(buf)
   vim.keymap.set("n", "K", function() M.step_file(-1) end, o)
   vim.keymap.set("n", "U", function() M.step_commit(-1) end, o)
   vim.keymap.set("n", "D", function() M.step_commit(1) end, o)
+  -- ]c/[c: next / prev change block in this file; past the last/first one, roll
+  -- over into the next / prev file. (n/p stay free for search / put.)
+  vim.keymap.set("n", "]c", function() M.step_change(1) end, o)
+  vim.keymap.set("n", "[c", function() M.step_change(-1) end, o)
   vim.keymap.set("n", "?", function() M.show_help() end, o)
   vim.keymap.set("n", "q", function() M.close() end, o)
 end
@@ -599,7 +660,7 @@ end
 
 -- Diff parsing / line mapping lives in config.review_diff (pure functions).
 local rdiff = require("config.review_diff")
-local src_for_row, map_line, numbered_diff = rdiff.src_for_row, rdiff.map_line, rdiff.numbered_diff
+local src_for_row, map_line = rdiff.src_for_row, rdiff.map_line
 local diff_status, parse_hunks = rdiff.diff_status, rdiff.parse_hunks
 
 -- Build (and cache) the review buffer for one file. Default: the WHOLE file with
@@ -628,7 +689,7 @@ local function ensure_file_buf(st, entry)
   -- out show red, the base lines it restored show green.
   if entry.reverted and not right then left = "HEAD" end
 
-  -- the real unified diff is kept for the checker prompt regardless of how we render
+  -- the real unified diff is kept regardless of how we render
   local diff
   if entry.untracked then
     diff = table.concat(vim.fn.systemlist({
@@ -667,6 +728,12 @@ local function ensure_file_buf(st, entry)
   else
     readable = vim.fn.filereadable(abspath) == 1 and not entry.binary
     if readable then content = vim.fn.readfile(abspath) end
+  end
+
+  -- git reads an LFS file as its pointer, so numstat calls it text while the
+  -- working tree holds binary.
+  if readable and has_nul(content) then
+    content, readable = nil, false
   end
 
   if readable then
@@ -717,7 +784,7 @@ local function ensure_file_buf(st, entry)
     -- Deleted lines render as virt_lines, which start at screen column 0 with no
     -- number/sign/fold gutter of their own — so they must be padded by the window's
     -- gutter width to line up under the code. That width isn't known until the
-    -- buffer is shown (and grows when checker findings add signs), so stash the del
+    -- buffer is shown (and grows when findings add signs), so stash the del
     -- data here and let paint_dels() draw it with the live gutter width at show time.
     local del_data = {}
     for _, d in ipairs(dels) do
@@ -798,7 +865,7 @@ local function paint_dels(st, path)
   end
 end
 
--- Display a file's diff in the right pane (no checker run).
+-- Display a file's diff in the right pane.
 -- Defined below, once publish() and ensure_qf_open() are in scope.
 local apply_findings
 
@@ -898,17 +965,6 @@ function M.tag_back()
   end
 end
 
--- Resolve the configured checker list. Falls back to a single AI checker built
--- from the existing settings_local.diff_review config.
-local function get_checkers()
-  local rv = settings.get("review_view")
-  if type(rv) == "table" and type(rv.checkers) == "table" and #rv.checkers > 0 then
-    return rv.checkers
-  end
-  local cmd, env = settings.ai_command()
-  return { { name = "ai", cmd = cmd, input = "prompt", env = env } }
-end
-
 -- Rebuild quickfix + per-buffer diagnostics from the accumulated item list.
 local function publish(st)
   if not is_live(st) then return end   -- review was closed: ignore late callbacks
@@ -918,10 +974,21 @@ local function publish(st)
     if it.bufnr and vim.api.nvim_buf_is_valid(it.bufnr) then items[#items + 1] = it end
   end
   st.items = items
+  -- The published list mirrors the file on screen, not every file visited: buffers
+  -- are bufhidden=hide so they stay valid, and without this the list only ever grows.
+  -- st.items keeps the full set, so another file's items return when it is shown.
+  local shown = st.current_file and st.current_file.path
+  if shown then
+    local scoped = {}
+    for _, it in ipairs(items) do
+      if it._file == shown then scoped[#scoped + 1] = it end
+    end
+    items = scoped
+  end
   -- the quickfix is a single shared list; only own it when this review's tab is
-  -- active, so a background review's checkers don't hijack the one you're reading.
+  -- active, so a background review's findings don't hijack the one you're reading.
   if st == reviews[vim.api.nvim_get_current_tabpage()] then
-    vim.fn.setqflist({}, "r", { title = "Review checkers", items = items })
+    vim.fn.setqflist({}, "r", { title = "Review findings", items = items })
   end
   local by_buf = {}
   for _, it in ipairs(items) do
@@ -980,12 +1047,12 @@ end
 
 -- Replay the findings of a recorded review (:ReviewFindings) onto this file.
 -- Nothing is executed: the findings were produced elsewhere, so opening a file
--- annotates it without invoking any checker. `r` still runs the real ones.
+-- annotates it without running anything.
 -- The commit this review is showing: the checkpoint being browsed, else HEAD.
 -- Cached per ref and invalidated by M.refresh(), so a commit/amend re-resolves —
 -- a stale value here would match findings written against the previous commit.
 local function reviewed_sha(st)
-  local ref = st.view_ref or "HEAD"
+  local ref = st.view_ref or st.mr_head or "HEAD"
   if st.head_sha == nil or st.head_sha_ref ~= ref then
     local okh, outh = git(st.root, { "rev-parse", ref })
     st.head_sha, st.head_sha_ref = (okh and outh[1]) or false, ref
@@ -1029,141 +1096,6 @@ end
 function M.reapply_findings()
   sync()
   if S and S.current_file then apply_findings(S, S.current_file) end
-end
-
--- Substitute ${file} / ${path} placeholders in a checker's argv.
-local function expand_cmd(cmd, abspath, relpath)
-  local out = {}
-  for _, a in ipairs(cmd) do
-    a = a:gsub("${file}", abspath):gsub("${path}", relpath)
-    table.insert(out, a)
-  end
-  return out
-end
-
--- Run every configured checker on one file, asynchronously, merging LOC output
--- into the shared quickfix list + the file's diff buffer.
-local function run_checkers(st, entry, opts)
-  if not entry then return end
-  opts = opts or {}
-  local path = entry.path
-
-  -- Always switch the diff pane to the selected file.
-  local buf, diff, linemap = ensure_file_buf(st, entry)
-  show_file(st, entry)
-
-  -- Only the checker run is guarded: skip if already running or already done
-  -- (unless forced via `r`). The view still switched above.
-  if st.inflight[path] then return end
-  if st.done[path] and not opts.force then return end
-
-  -- drop any previous items for this file (re-run / refresh)
-  st.items = vim.tbl_filter(function(it) return it._file ~= path end, st.items)
-  st.done[path] = nil
-
-  local checkers = get_checkers()
-  local scope = vim.fn.fnamemodify(path, ":t")
-
-  -- prompt body (for input="prompt" checkers)
-  local rc = require("config.review_context")
-  local pdiff = diff
-  if #pdiff > MAX_DIFF_CHARS then
-    -- Cut back to the last COMPLETE line so we never split a token mid-line
-    -- (a mid-token cut made the AI report false "incomplete code" syntax errors).
-    local cut = pdiff:sub(1, MAX_DIFF_CHARS)
-    cut = cut:sub(1, (cut:match(".*()\n") or (#cut + 1)) - 1)
-    pdiff = cut .. "\n[... diff truncated for length. Do NOT report syntax errors, "
-      .. "unbalanced/unclosed brackets, or 'incomplete code' caused by this cut-off. ...]"
-  end
-  local subjects = rc.format_subjects(rc.commit_subjects(st.root, (st.view_left or st.merge_base),
-    st.view_ref or "HEAD", 10))
-  local pparts = { REVIEW_PROMPT, "" }
-  if subjects then table.insert(pparts, "Commits:"); table.insert(pparts, subjects); table.insert(pparts, "") end
-  table.insert(pparts, "File: " .. path); table.insert(pparts, "")
-  table.insert(pparts, "Diff (added/context lines prefixed with `<line-number><TAB>`):")
-  table.insert(pparts, "```"); table.insert(pparts, numbered_diff(pdiff)); table.insert(pparts, "```")
-  local prompt = table.concat(pparts, "\n")
-
-  local abspath = st.root .. "/" .. path
-  local runner = require("config.agent_runner")
-  local pending = 0
-  st.inflight[path] = 0
-
-  vim.notify(("review_view: %s — running %d checker(s)..."):format(scope, #checkers), vim.log.levels.INFO)
-
-  for _, chk in ipairs(checkers) do
-    local cmd = chk.cmd
-    if type(cmd) == "string" then cmd = { cmd } end
-    if type(cmd) == "table" and cmd[1] then
-      cmd = expand_cmd(cmd, abspath, path)
-      local input = chk.input or "prompt"
-      local stdin = (input == "prompt" and prompt) or (input == "diff" and diff) or nil
-      local name = chk.name or cmd[1]:match("[^/]+$") or "checker"
-
-      pending = pending + 1
-      st.inflight[path] = pending
-
-      runner.run_cmd(cmd, {
-        label = scope .. ":" .. name,
-        env = chk.env,
-        stdin = stdin,
-        on_line = function(line)
-          if not is_live(st) then return end   -- review closed: drop late output
-          local _, lnum, msg = line:match("^LOC:%s*([^:]+):(%d+)%s+(.+)")
-          if not (lnum and msg) then return end
-          if not vim.api.nvim_buf_is_valid(buf) then return end
-          local row = map_line(linemap, tonumber(lnum))
-          table.insert(st.items, {
-            bufnr = buf, lnum = row, col = 1,
-            text = "[" .. name .. "] " .. msg, type = "W",
-            _file = path, _checker = name,
-          })
-          vim.schedule(function() publish(st) end)
-        end,
-        on_exit = function(code, stderr)
-          vim.schedule(function()
-            if not is_live(st) then return end   -- review closed: drop late results
-            pending = pending - 1
-            st.inflight[path] = pending
-            if code ~= 0 and stderr ~= "" then
-              vim.notify(("review_view: %s:%s exited %d\n%s"):format(scope, name, code, stderr),
-                vim.log.levels.WARN)
-            end
-            publish(st)
-            if pending <= 0 then
-              st.inflight[path] = nil
-              st.done[path] = true
-              local n = 0
-              for _, it in ipairs(st.items) do if it._file == path then n = n + 1 end end
-              if n > 0 then
-                -- show results at the bottom without yanking focus from wherever you are
-                ensure_qf_open()
-                vim.notify(("review_view: %s — %d issue(s)"):format(scope, n), vim.log.levels.WARN)
-              else
-                vim.notify("review_view: " .. scope .. " — no issues", vim.log.levels.INFO)
-              end
-            end
-          end)
-        end,
-      })
-    end
-  end
-
-  if pending == 0 then
-    st.inflight[path] = nil
-    vim.notify("review_view: no valid checkers configured", vim.log.levels.WARN)
-  end
-end
-
--- Run the checkers on the file currently shown in the diff pane (the `r` key
--- there mirrors `r` in the sidebar).
-function M.run_checkers_current()
-  sync()
-  if not S or not S.current_file then
-    vim.notify("review_view: no file shown to check", vim.log.levels.WARN)
-    return
-  end
-  run_checkers(S, S.current_file, { force = true })
 end
 
 -- Push the current branch to the remote; force uses --force-with-lease (safe
@@ -1271,9 +1203,11 @@ function M.amend()
   require("config.review_commit").amend(st.root, { branch = branch, on_done = on_done })
 end
 
--- Rebase the current branch onto the latest base (B): fetch <remote>/develop,
--- then `git rebase <remote>/develop`. On conflicts, offers to abort. Refuses on
--- a detached HEAD (ReviewMR worktree). Refreshes the review afterward.
+-- Rebase the current branch onto the latest base (B) — the review's base, so
+-- whatever gB picked (develop by default): fetch <remote>/<base>, then
+-- `git rebase <remote>/<base>`; a base that exists only locally is used as is.
+-- On conflicts, offers to abort. Refuses on a detached HEAD (ReviewMR worktree).
+-- Refreshes the review afterward.
 function M.rebase()
   if not sync() then return end
   local root = S.root
@@ -1286,10 +1220,11 @@ function M.rebase()
   local remote = remote_name()
   local base = S.base:gsub("^" .. remote .. "/", "")
   local onto = remote .. "/" .. base
+  local on_remote = git(root, { "fetch", remote, base })
+  if not on_remote then onto = base end
   if vim.fn.confirm(("Rebase '%s' onto latest %s?"):format(branch, onto), "&Yes\n&No", 2) ~= 1 then return end
 
-  vim.notify(("review_view: fetching %s, rebasing %s onto %s..."):format(base, branch, onto), vim.log.levels.INFO)
-  git(root, { "fetch", remote, base })
+  vim.notify(("review_view: rebasing %s onto %s..."):format(branch, onto), vim.log.levels.INFO)
   vim.system({ "git", "-C", root, "rebase", onto }, { text = true }, function(res)
     vim.schedule(function()
       if res.code == 0 then
@@ -1475,8 +1410,7 @@ function M.refresh()
   if okm and mb[1] and mb[1] ~= "" then st.merge_base = mb[1] end
   local okb, br = git(st.root, { "symbolic-ref", "--short", "HEAD" })
   if okb and br[1] and br[1] ~= "" then st.head_ref = br[1] end
-  local okp, pref = git(st.root, { "rev-parse", "--verify", "--quiet", "@{u}" })
-  st.pushed_ref = (okp and pref[1] and pref[1] ~= "") and pref[1] or nil
+  st.pushed_ref = pushed_ref_for(st.root)
 
   -- detach the diff pane before wiping its buffers
   if vim.api.nvim_win_is_valid(st.diff_win) and st.placeholder_buf then
@@ -1486,16 +1420,16 @@ function M.refresh()
     if vim.api.nvim_buf_is_valid(b) then pcall(vim.api.nvim_buf_delete, b, { force = true }) end
   end
   st.file_bufs, st.diffs, st.linemaps, st.dels = {}, {}, {}, {}
-  st.items, st.done, st.inflight = {}, {}, {}
+  st.items = {}
   st.current_file = nil
   st.head_sha, st.head_sha_ref = nil, nil   -- HEAD may have moved (commit/amend/checkout)
   -- deleting the file buffers above already cleared their diagnostics; only clear
   -- the shared quickfix (this review owns the active tab during a user refresh).
-  vim.fn.setqflist({}, "r", { title = "Review checkers", items = {} })
+  vim.fn.setqflist({}, "r", { title = "Review findings", items = {} })
 
   -- (re)list the branch's commits; if the commit we're viewing has vanished (rebase,
   -- amend, reset), fall back to the live view rather than diffing against a dead sha.
-  st.commits = list_commits(st.root, st.merge_base, "HEAD", 200)
+  st.commits = list_commits(st.root, st.merge_base, st.mr_head or "HEAD", 200)
   -- Drop range marks whose commit no longer exists (rebase / amend / reset).
   if st.mark_a and not target_index(st, st.mark_a) then st.mark_a = nil end
   if st.mark_b and not target_index(st, st.mark_b) then st.mark_b = nil end
@@ -1527,12 +1461,13 @@ function M.refresh()
       st.view_left or st.merge_base, st.head_ref, st.pushed_ref)
   end
   st.upstream = upstream_status(st.root)
+  st.behind_base = G.behind_base(st.root, st.base, st.mr_head)
   ensure_tags(st, true) -- code may have moved since last index
   render_sidebar(st.sidebar_buf, st)
   load_ticket(st)       -- (re)fetch the Jira ticket if not already loaded
 
   -- Keep the same file on screen after the rebuild. Prefer its entry from the new
-  -- file list (so diff overlays/checkers stay wired up); otherwise — e.g. switching
+  -- file list (so diff overlays/findings stay wired up); otherwise — e.g. switching
   -- to a commit that didn't touch this file — synthesize a bare entry so we still
   -- show the file as it stood at that commit (or "no file in the commit" if absent).
   if prev_path then
@@ -1561,7 +1496,7 @@ function M.view_commit(sha, opts)
   opts = opts or {}
   st.view_ref = sha
   st.view_single = opts.single or nil
-  st.view_left = opts.single and (sha .. "~1") or nil
+  st.view_left = opts.single and (sha .. "~1") or st.mr_base
   st.view_range = nil   -- a checkpoint replaces the range view; the marks stay for T
   st.view_short = sha:sub(1, 8)
   for _, c in ipairs(st.commits or {}) do if c.sha == sha then st.view_short = c.short; break end end
@@ -1579,6 +1514,67 @@ function M.view_live()
   st.view_ref, st.view_left, st.view_short, st.view_single, st.view_range = nil, nil, nil, nil, nil
   M.refresh()
   vim.notify(("review_view: back to live (whole branch vs %s)"):format(st.base), vim.log.levels.INFO)
+end
+
+-- Pick another base branch (gB) and rebuild the review against it: the merge-base,
+-- the commit list and the whole-branch diff all move to the new base. A local
+-- branch is fast-forwarded to its remote first, like the base on open; a
+-- remote-only one is reviewed as <remote>/<name> without creating a local branch.
+function M.choose_base()
+  local st = sync()
+  if not st then return end
+  local remote = remote_name()
+  require("config.tree_git_switch").pick(st.root, {
+    title = "Review base",
+    current = (st.base:gsub("^" .. remote .. "/", "")),
+    on_choose = function(b)
+      local ref
+      if b.kind == "local" then
+        ref = b.name
+        refresh_base(st.root, ref)
+      else
+        git(st.root, { "fetch", remote, b.name })
+        ref = remote .. "/" .. b.name
+      end
+      if ref == st.base then return end
+      st.base = ref
+      base_override[st.root] = ref
+      -- The old checkpoint/range belonged to the old base's commit list.
+      st.view_ref, st.view_left, st.view_short, st.view_single, st.view_range = nil, nil, nil, nil, nil
+      st.mark_a, st.mark_b = nil, nil
+      M.refresh()
+      vim.notify(("review_view: base → %s (%d files)"):format(ref, #st.files), vim.log.levels.INFO)
+    end,
+  })
+end
+
+-- Switch the repo's active branch (gS) — the side being reviewed — and rebuild the
+-- review for it against the same base. A real `git checkout` (via the tree
+-- switcher, so a tracked branch is fast-forwarded too); refused in an MR review,
+-- whose detached worktree has no branch of its own to switch.
+function M.choose_head()
+  local st = sync()
+  if not st then return end
+  if st.mr_iid or st.mr_head then
+    vim.notify("review_view: MR review (detached worktree) — no branch to switch", vim.log.levels.WARN)
+    return
+  end
+  local sw = require("config.tree_git_switch")
+  sw.pick(st.root, {
+    title = "Review branch (checkout)",
+    on_choose = function(b)
+      if not sw.checkout(st.root, b, {
+        -- Busy in another worktree: review it there, in its own tab.
+        on_worktree = function(wt) M.open(wt) end,
+      }) then return end
+      -- Checkpoints, range marks and the ticket all belonged to the old branch.
+      st.view_ref, st.view_left, st.view_short, st.view_single, st.view_range = nil, nil, nil, nil, nil
+      st.mark_a, st.mark_b = nil, nil
+      st.ticket = nil
+      M.refresh()
+      vim.notify(("review_view: %s → %s (%d files)"):format(st.base, st.head_ref, #st.files), vim.log.levels.INFO)
+    end,
+  })
 end
 
 -- The visible file rows in sidebar order, as { row, entry }. Skips folder headers
@@ -1613,6 +1609,50 @@ function M.step_file(dir)
   if vim.api.nvim_win_is_valid(st.sidebar_win) then
     pcall(vim.api.nvim_win_set_cursor, st.sidebar_win, { f.row, 0 })
   end
+end
+
+-- Start lines (sorted) of the change blocks in diff buffer `buf`: runs of
+-- consecutive added / changed / deleted-anchor lines count as one block.
+local function change_starts(st, buf)
+  local set = {}
+  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, HL_NS, 0, -1, { details = true })) do
+    if m[4] and m[4].line_hl_group then set[m[2] + 1] = true end
+  end
+  local path = st.current_file and st.current_file.path
+  for _, d in ipairs(path and st.dels[path] or {}) do set[d.row + 1] = true end
+  local starts = {}
+  for l in pairs(set) do if not set[l - 1] then starts[#starts + 1] = l end end
+  table.sort(starts)
+  return starts, set
+end
+
+-- ]c / [c: jump to the next / prev change block (dir = +1 / -1). At the last /
+-- first block, moves on to the next / prev file's first / last change.
+function M.step_change(dir, from_edge)
+  local st = sync()
+  if not st or not vim.api.nvim_win_is_valid(st.diff_win) then return end
+  local buf = vim.api.nvim_win_get_buf(st.diff_win)
+  local starts, set = change_starts(st, buf)
+  local cur = vim.api.nvim_win_get_cursor(st.diff_win)[1]
+  local target
+  if from_edge then
+    target = dir > 0 and starts[1] or starts[#starts]
+  elseif dir > 0 then
+    for _, l in ipairs(starts) do if l > cur then target = l; break end end
+  else
+    local top = cur
+    while set[top - 1] do top = top - 1 end      -- start of the block we are in
+    for i = #starts, 1, -1 do if starts[i] < top then target = starts[i]; break end end
+  end
+  if target then
+    pcall(vim.api.nvim_win_set_cursor, st.diff_win, { target, 0 })
+    vim.api.nvim_win_call(st.diff_win, function() vim.cmd("normal! zz") end)
+    return
+  end
+  if from_edge then return end                   -- new file has no changes: stay put
+  local before = st.current_file and st.current_file.path
+  M.step_file(dir)
+  if st.current_file and st.current_file.path ~= before then M.step_change(dir, true) end
 end
 
 -- U/D: step through the checkpoint list (index 1 = working-tree/live, then the
@@ -1767,7 +1807,7 @@ local function build_ui(st)
   -- current window becomes the diff (right) pane; start with an empty placeholder
   -- so nothing runs until the user selects a file.
   st.diff_win = vim.api.nvim_get_current_win()
-  -- Pin the sign column to a fixed width: checker findings add diagnostic signs
+  -- Pin the sign column to a fixed width: findings add diagnostic signs
   -- later, and with the default "auto" the gutter would widen after the deleted
   -- lines are painted, knocking them out of alignment (paint_dels pads to textoff).
   vim.wo[st.diff_win].signcolumn = "yes:1"
@@ -1818,26 +1858,30 @@ local function build_ui(st)
     "            with nothing marked: everything since the previous commit",
     "",
     "  SIDEBAR (file list)",
-    "    ⏎      show diff / fold / ticket     r        run checkers",
+    "    ⏎      show diff / fold / ticket",
     "    J / K   next / prev file             U / D    step commits (→live / →older)",
     "    a / b   mark commit range ends       T        range ⇄ whole branch",
     "                                            (unmarked: since prev commit)",
     "    gJ      open Jira ticket (asks for key if unknown) → main window + tasks/",
     "    Tab/za  fold folder                  zM/zR    fold / unfold all",
-    "    X       revert WHOLE file → base     C        CodeCompanion chat",
+    "    X       revert WHOLE file → base",
     "    c       commit (AI message, editable, then stages & commits everything)",
     "    A       amend last commit (Reword with AI / Keep message)",
     "    P       push (Force option)          B        rebase onto latest base",
+    "    gB      choose the base branch to review against (float, like tree gB)",
+    "    gS      switch the reviewed branch (git checkout, then rebuild)",
     "    R       refresh                      ]q/[q    prev / next finding",
     "    q       close review",
     "",
     "  DIFF PANE",
-    "    e       edit file in a tab           C        CodeCompanion (n/v)",
-    "            (a selection takes in the red deleted lines next to it, sent as a diff)",
+    "    e       edit file in a tab",
     "    J / K   next / prev file             U / D    step commits (→live / →older)",
+    "    ]c / [c next / prev change (rolls into next / prev file)",
     "    T       range ⇄ whole branch         gh       back to live",
-    "    <C-]>   go to definition (gd/]d)     <C-t>    jump back  ·  r  run checkers",
+    "    <C-]>   go to definition (gd/]d)     <C-t>    jump back",
     "    B       rebase onto latest base      P        push (Force option)",
+    "    gB      choose the base branch to review against",
+    "    gS      switch the reviewed branch (git checkout)",
     "    c       commit (AI message, editable)   A     amend last commit",
     "    X       revert change under cursor → base (develop)",
     "    ]q/[q   prev / next finding          R        refresh",
@@ -1910,10 +1954,6 @@ local function build_ui(st)
   vim.keymap.set("n", "<S-Down>", function() M.extend_range(1) end, o)
   vim.keymap.set("n", "T", function() M.toggle_range() end, o)
   vim.keymap.set("n", "<Esc>", function() M.clear_range() end, o)
-  vim.keymap.set("n", "r", function()
-    local e = entry_under_cursor()
-    if e and not e.ticket and not e.commit and not e.live then run_checkers(st, e, { force = true }) end
-  end, o)
   vim.keymap.set("n", "<Tab>", function() toggle_fold(st) end, o)
   vim.keymap.set("n", "za", function() toggle_fold(st) end, o)
   vim.keymap.set("n", "zM", function() fold_all(st, true) end, o)
@@ -1921,6 +1961,8 @@ local function build_ui(st)
   vim.keymap.set("n", "R", function() M.refresh() end, o)
   vim.keymap.set("n", "P", function() M.push() end, o)
   vim.keymap.set("n", "B", function() M.rebase() end, o)
+  vim.keymap.set("n", "gB", function() M.choose_base() end, o)
+  vim.keymap.set("n", "gS", function() M.choose_head() end, o)
   vim.keymap.set("n", "c", function() M.commit() end, o)
   vim.keymap.set("n", "A", function() M.amend() end, o)
   vim.keymap.set("n", "gJ", function() M.open_ticket() end, o)
@@ -1929,26 +1971,16 @@ local function build_ui(st)
   vim.keymap.set("n", "K", function() M.step_file(-1) end, o)
   vim.keymap.set("n", "U", function() M.step_commit(-1) end, o)
   vim.keymap.set("n", "D", function() M.step_commit(1) end, o)
-  vim.keymap.set("n", "C", function() M.codecompanion({ entry = entry_under_cursor() }) end, o)
   vim.keymap.set("n", "?", function() M.show_help() end, o)
   vim.keymap.set("n", "q", M.close, o)
   vim.keymap.set("n", "]q", function() M.qf_next() end, o)
   vim.keymap.set("n", "[q", function() M.qf_prev() end, o)
 end
 
--- Bring the base branch up to its origin state so the review is against the
--- latest develop. Best-effort: refresh origin/<base>, then fast-forward the local
--- branch ref (git skips it automatically if <base> is checked out or not a ff).
-local function refresh_base(root, base)
-  local remote = remote_name()
-  local branch = base:gsub("^" .. remote .. "/", "")
-  git(root, { "fetch", remote, branch })
-  git(root, { "fetch", remote, branch .. ":" .. branch })
-end
-
 -- Open the review view for the repo containing `path` (file or directory).
 -- opts.head_label overrides the displayed HEAD name (e.g. a detached MR review);
 -- opts.base overrides the base ref (e.g. origin/develop for an MR review);
+-- opts.mr_head is the MR's own head when HEAD is GitLab's merge of it into the base;
 -- opts.on_close is called when the view is closed (e.g. to remove a worktree).
 function M.open(path, opts)
   opts = opts or {}
@@ -1963,7 +1995,7 @@ function M.open(path, opts)
   end
   local root = out[1]
 
-  local base = opts.base or resolve_base(root)
+  local base = opts.base or base_override[root] or resolve_base(root)
   if not base then
     vim.notify("review_view: no base branch found", vim.log.levels.WARN)
     return
@@ -1979,10 +2011,13 @@ function M.open(path, opts)
   local okm, mb = git(root, { "merge-base", base, "HEAD" })
   local merge_base = (okm and mb[1] and mb[1] ~= "") and mb[1] or base
 
-  -- Remote feature branch (@{u}) sha, or nil on a detached HEAD / no upstream —
-  -- the reference for the pushed-vs-unpushed colouring.
-  local okp, pref = git(root, { "rev-parse", "--verify", "--quiet", "@{u}" })
-  local pushed_ref = (okp and pref[1] and pref[1] ~= "") and pref[1] or nil
+  -- Commits are browsed from the MR's fork point: the merge commit is GitLab's, and
+  -- measuring them from the target's tip would show its newer changes as reverted.
+  local okf, fork = git(root, { "merge-base", base, opts.mr_head or "HEAD" })
+  local mr_base = opts.mr_head and okf and fork[1] or nil
+
+  -- The reference for the pushed-vs-unpushed colouring (see pushed_ref_for).
+  local pushed_ref = pushed_ref_for(root)
 
   local files = collect_files(root, base, merge_base, head_ref, pushed_ref)
   if #files == 0 then
@@ -1993,30 +2028,31 @@ function M.open(path, opts)
   -- Each call opens an independent review in its own tab; existing reviews stay.
   S = {
     root = root, base = base, head_ref = head_ref, merge_base = merge_base,
-    pushed_ref = pushed_ref,   -- @{u} sha: reference for pushed-vs-unpushed colours
+    pushed_ref = pushed_ref,   -- reference for pushed-vs-unpushed colours (pushed_ref_for)
     repo = repo_name(root), tags_file = tags_path(root),
     mr_iid = opts.mr_iid,   -- set by :ReviewMR; the GitLab MR number this review came from
+    mr_head = opts.mr_head, mr_base = mr_base,
     on_close = opts.on_close,
     files = files, collapsed = {},
-    commits = list_commits(root, merge_base, "HEAD", 200),  -- checkpoints to browse
+    commits = list_commits(root, merge_base, opts.mr_head or "HEAD", 200),  -- checkpoints to browse
     view_ref = nil, view_left = nil, view_short = nil, view_single = nil,  -- live by default
     mark_a = nil, mark_b = nil, view_range = nil,   -- commit-range marks (a/b) + resolved range
     file_bufs = {}, diffs = {}, linemaps = {}, dels = {},  -- per-file caches
-    items = {},                                 -- accumulated quickfix items (tagged _file/_checker)
-    inflight = {}, done = {},                    -- path -> running count / completed
+    items = {},                                 -- accumulated quickfix items (tagged _file)
   }
   S.upstream = upstream_status(root)
+  S.behind_base = G.behind_base(root, base, opts.mr_head)
   ensure_tags(S, true) -- (re)index the repo so <C-]> resolves definitions
   build_ui(S)                    -- creates the tab; sets S.tabpage
   reviews[S.tabpage] = S         -- register this review under its tab
   -- start fresh: this review owns the shared quickfix while its tab is active
-  vim.fn.setqflist({}, "r", { title = "Review checkers", items = {} })
+  vim.fn.setqflist({}, "r", { title = "Review findings", items = {} })
   render_sidebar(S.sidebar_buf, S)
   load_ticket(S)        -- fetch the Jira ticket (async) → sidebar node + tasks mirror
   -- No file is shown on open (empty placeholder) so nothing runs until selection.
   if vim.api.nvim_win_is_valid(S.sidebar_win) then
     vim.api.nvim_set_current_win(S.sidebar_win)
-    pcall(vim.api.nvim_win_set_cursor, S.sidebar_win, { 6, 0 })
+    pcall(vim.api.nvim_win_set_cursor, S.sidebar_win, { S.behind_base > 0 and 7 or 6, 0 })
   end
   vim.notify(("review_view: %s   %s → %s   (%d files)"):format(S.repo, base, head_ref, #files),
     vim.log.levels.INFO)
@@ -2108,6 +2144,7 @@ function M.context_for(bufnr, r1, r2)
   return {
     file = path, l1 = lo, l2 = hi, lines = lines, ft = ft,
     repo = st.repo, base = st.base, head = st.head_ref,   -- which repo / branches
+    root = st.root,                                       -- where an agent asked about it should run
   }
 end
 
@@ -2344,82 +2381,6 @@ function M.edit_return(path, review)
       if e.path == path then show_file(st, e); break end
     end
   end
-end
-
--- Open a CodeCompanion chat seeded with the current review context: the file
--- under review, its diff, the checker findings, and commit subjects. opts.entry
--- overrides the file (e.g. the sidebar row under the cursor); opts.visual adds the
--- current visual selection as a focus block.
-function M.codecompanion(opts)
-  opts = opts or {}
-  local st = sync()
-  if not st then return end
-  local cc_ok, cc = pcall(require, "codecompanion")
-  if not cc_ok then
-    vim.notify("review_view: CodeCompanion not available", vim.log.levels.WARN); return
-  end
-  local entry = opts.entry or st.current_file
-  if entry and (entry.ticket or entry.commit or entry.live) then
-    entry = st.current_file   -- ticket / commit / live nodes aren't files
-  end
-  if not entry then
-    vim.notify("review_view: select a file first (⏎)", vim.log.levels.WARN); return
-  end
-  local path = entry.path
-  local rc = require("config.review_context")
-
-  -- make sure the file's diff is computed/cached
-  if not st.diffs[path] then ensure_file_buf(st, entry) end
-
-  local parts = {}
-  local right_desc = (st.view_range and st.view_range.right and ("commit " .. st.view_short))
-    or (st.view_ref and ("commit " .. st.view_short)) or "working tree"
-  table.insert(parts, ("Reviewing `%s` (`%s` → %s) in repo `%s`."):format(
-    path, (st.view_left or st.base), right_desc, rc.repo_name(st.root)))
-
-  local subjects = rc.format_subjects(rc.commit_subjects(st.root, (st.view_left or st.merge_base),
-    st.view_ref or "HEAD", 30))
-  if subjects then
-    table.insert(parts, ""); table.insert(parts, "Commits in this range:"); table.insert(parts, subjects)
-  end
-
-  local findings = {}
-  for _, it in ipairs(st.items) do
-    if it._file == path then findings[#findings + 1] = ("- line %d: %s"):format(it.lnum, it.text) end
-  end
-  if #findings > 0 then
-    table.insert(parts, ""); table.insert(parts, "Checker findings for this file:")
-    vim.list_extend(parts, findings)
-  end
-
-  local diff = st.diffs[path]
-  if diff and vim.trim(diff) ~= "" then
-    table.insert(parts, ""); table.insert(parts, "Diff:")
-    table.insert(parts, "```diff"); table.insert(parts, diff); table.insert(parts, "```")
-  end
-
-  if opts.visual then
-    local buf = vim.api.nvim_get_current_buf()
-    local l1, l2 = vim.fn.getpos("'<")[2], vim.fn.getpos("'>")[2]
-    if l1 > 0 and l2 > 0 then
-      if l1 > l2 then l1, l2 = l2, l1 end
-      local ctx = M.context_for(buf, l1, l2)
-      local lines = (ctx and ctx.lines) or vim.api.nvim_buf_get_lines(buf, l1 - 1, l2, false)
-      local ft = (ctx and ctx.ft) or vim.bo[buf].filetype or ""
-      table.insert(parts, "")
-      table.insert(parts, ("Focus on lines %d-%d:"):format((ctx and ctx.l1) or l1, (ctx and ctx.l2) or l2))
-      table.insert(parts, "```" .. ft); table.insert(parts, table.concat(lines, "\n")); table.insert(parts, "```")
-    end
-  end
-
-  table.insert(parts, "")
-  local chat = cc.chat({ messages = { { role = "user", content = table.concat(parts, "\n") } }, auto_submit = false })
-  vim.schedule(function()
-    if chat and chat.ui and chat.ui.win and vim.api.nvim_win_is_valid(chat.ui.win) then
-      vim.api.nvim_set_current_win(chat.ui.win)
-    end
-    vim.cmd("startinsert")
-  end)
 end
 
 -- nvim-tree entry point: open for the node under the cursor.

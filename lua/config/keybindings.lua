@@ -1,5 +1,5 @@
 -- Keybindings. Feature logic lives in the config.* modules (run_terminal,
--- python_run, tts, codecompanion_actions, reload, …) — this file only maps keys
+-- python_run, tts, ask, reload, …) — this file only maps keys
 -- and keeps a few small window/UI helpers.
 local default_opts = { noremap = true, silent = true }
 
@@ -122,20 +122,9 @@ map("t", "<C-\\>m", switch_terminal_from_term, { desc = "Switch terminal (from t
 map("n", "<leader>mm", function() require("config.md_server").open() end, { desc = "Markdown view (HTTP server, live)" })
 map("n", "<leader>ms", function() require("config.md_server").stop() end, { desc = "Markdown server stop" })
 
--- CodeCompanion
-map({ "n", "v" }, "<C-l>", function() require("config.codecompanion_actions").chat_with_selection() end,
-  { desc = "CodeCompanion chat with selection" })
-map({ "n", "v" }, "<C-k>", function() require("config.codecompanion_k").short_explain() end,
-  { desc = "CodeCompanion short explain (K window)" })
-map("v", "<leader>ci", function() require("config.codecompanion_actions").rewrite_selection() end,
-  { desc = "Rewrite selected text (CodeCompanion)" })
-map("v", "<leader>cq", function() require("config.codecompanion_actions").review_question() end,
-  { desc = "CodeCompanion review question (base..HEAD)" })
-map("n", "<leader>cc", "<cmd>CodeCompanionChat<CR>", { desc = "CodeCompanion chat" })
-map("n", "<A-l>", "<cmd>CodeCompanionChat Toggle<CR>", { desc = "Toggle CodeCompanion chat" })
-map("n", "¬", "<cmd>CodeCompanionChat Toggle<CR>", { desc = "Toggle CodeCompanion chat" })
-map("n", "<leader>cm", "<cmd>CodeCompanion /commit<CR>", { desc = "CodeCompanion commit message" })
-map("v", "<leader>ca", "<cmd>CodeCompanionActions<CR>", { desc = "CodeCompanion actions" })
+-- Agent (settings_local.agent, else the claude CLI)
+map({ "n", "v" }, "<C-k>", function() require("config.ask").ask() end,
+  { desc = "Ask the agent about the selection / cursor spot" })
 
 -- Close the red/green (gR) review view if it's open
 map("n", "<leader>gc", function() require("config.review_view").close() end, { desc = "Close review view" })

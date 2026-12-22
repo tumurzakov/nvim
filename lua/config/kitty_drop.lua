@@ -68,16 +68,28 @@ local function list_windows(sock, self_id)
   return out
 end
 
--- A candidate matches the saved destination if any stable hint lines up.
-local function matches(c, saved)
-  if not saved then return false end
-  return (saved.tab_title and saved.tab_title ~= "" and c.tab_title == saved.tab_title)
-    or (saved.win_title and saved.win_title ~= "" and c.win_title == saved.win_title)
-    or (saved.cwd and saved.cwd ~= "" and c.cwd == saved.cwd)
+-- How well a candidate matches the saved destination; 0 = not it. Scored rather
+-- than first-hint-wins: windows commonly share a cwd (every tab opened in the same
+-- repo) and often a tab title too, so "any one hint lines up" picked whichever of
+-- them kitty happened to list first — usually the first tab, not the one chosen
+-- last time. The window title carries the running program, so it discriminates
+-- best; cwd alone is only a tiebreak.
+--
+-- The window id is exact while kitty stays up, but ids are reassigned across
+-- restarts — so it only counts on top of a stable hint that already agrees, never
+-- on its own.
+local function score(c, saved)
+  if not saved then return 0 end
+  local s = 0
+  if saved.win_title and saved.win_title ~= "" and c.win_title == saved.win_title then s = s + 4 end
+  if saved.tab_title and saved.tab_title ~= "" and c.tab_title == saved.tab_title then s = s + 2 end
+  if saved.cwd and saved.cwd ~= "" and c.cwd == saved.cwd then s = s + 1 end
+  if s > 0 and saved.id and tostring(c.id) == tostring(saved.id) then s = s + 8 end
+  return s
 end
 
 local function remember(c)
-  save_dest({ tab_title = c.tab_title, win_title = c.win_title, cwd = c.cwd, label = c.label })
+  save_dest({ id = c.id, tab_title = c.tab_title, win_title = c.win_title, cwd = c.cwd, label = c.label })
 end
 
 -- Resolve the destination asynchronously and call cb(matcher, label) — or cb(nil)
@@ -104,10 +116,12 @@ local function resolve_dest(sock, cb)
     end)
   end
 
+  -- Best match, not the first one that scores at all: see score().
   local saved = load_saved()
-  local savedCand
+  local savedCand, best = nil, 0
   for _, c in ipairs(cands) do
-    if matches(c, saved) then savedCand = c; break end
+    local s = score(c, saved)
+    if s > best then savedCand, best = c, s end
   end
 
   if savedCand then

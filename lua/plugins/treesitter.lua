@@ -14,7 +14,6 @@ return {
 
     ts.setup({})
 
-    -- Needed by CodeCompanion markdown prompt library parser.
     pcall(function()
       ts.install({ "lua", "python", "yaml", "json", "markdown", "markdown_inline", "vim", "vimdoc", "query" })
     end)

@@ -23,7 +23,7 @@
 --
 -- review_view annotates each file as it is shown (⏎ in the sidebar): quickfix
 -- entries + inline diagnostics, tagged `[review]`. Nothing is executed, so reading
--- a review never invokes a checker; `r` still runs the real ones on top.
+-- a review never runs anything.
 local M = {}
 
 -- The active review: file, findings by repo-relative path, the commit it was

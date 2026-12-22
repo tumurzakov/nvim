@@ -1,7 +1,7 @@
 -- review_commit: the commit step of the review view (gR `c`).
 --
 -- Collects everything uncommitted in the working tree, has the configured AI CLI
--- (settings_local.diff_review, same one the review checkers use) draft a commit
+-- (settings.ai_command, the same one <C-k> uses) draft a commit
 -- message from that diff, shows it in an editable float for confirmation, and on
 -- ⏎ stages the whole tree and commits.
 local M = {}

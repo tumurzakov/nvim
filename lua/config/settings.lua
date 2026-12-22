@@ -27,9 +27,21 @@ function M.base_branch(default)
   return M.get("git_base_branch", default or "main")
 end
 
--- The configured AI CLI (settings_local.diff_review) as argv + env, for a one-shot
--- prompt piped on stdin. Shared by the review checkers and the commit-message writer.
+-- The configured agent CLI as argv + env, for a one-shot prompt piped on stdin
+-- with the answer read from stdout. Shared by <C-k> (config.ask) and the gR
+-- commit-message writer.
+--
+-- settings_local.agent = { cmd = { "codex", "exec", "-" }, env = { ... } } names
+-- any such CLI outright; without it this is the claude CLI, tuned by
+-- settings_local.diff_review (claude_command / model / env).
 function M.ai_command()
+  local agent = M.get("agent")
+  if type(agent) == "table" and type(agent.cmd) == "table" and agent.cmd[1] then
+    local cmd = vim.deepcopy(agent.cmd)
+    local exe = vim.fn.exepath(vim.fn.expand(cmd[1]))
+    if exe ~= "" then cmd[1] = exe end
+    return cmd, vim.tbl_extend("force", { CLAUDECODE = "" }, agent.env or {})
+  end
   local dr = M.get("diff_review")
   dr = type(dr) == "table" and dr or {}
   local cmd = { dr.claude_command or vim.fn.exepath("claude"), "-p", "--no-session-persistence" }

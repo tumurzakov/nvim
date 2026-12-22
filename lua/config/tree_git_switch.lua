@@ -6,8 +6,26 @@ local M = {}
 local G = require("config.git")
 local git, repo_root, remote_name, base_branch = G.run, G.root, G.remote, G.base_branch
 
+-- Local branches checked out in a worktree OTHER than `root`: name -> its path.
+-- git refuses to check such a branch out a second time ("already used by
+-- worktree at ..."), which is what agents working in their own worktrees cause.
+local function worktree_branches(root)
+  local ok, lines = git(root, { "worktree", "list", "--porcelain" })
+  local here = vim.fn.resolve(root)
+  local map, path = {}, nil
+  if not ok then return map end
+  for _, l in ipairs(lines) do
+    local p = l:match("^worktree (.+)$")
+    if p then path = p end
+    local br = l:match("^branch refs/heads/(.+)$")
+    if br and path and vim.fn.resolve(path) ~= here then map[br] = path end
+  end
+  return map
+end
+
 -- Branches sorted by most recent commit (stale ones sink to the end); a local
 -- branch shadows its remote counterpart; the current branch is pinned on top.
+-- A branch busy in another worktree carries `wt` = that worktree's path.
 local function branches(root)
   local cur
   local okc, c = git(root, { "symbolic-ref", "--quiet", "--short", "HEAD" })
@@ -35,8 +53,12 @@ local function branches(root)
     end
   end
 
+  local wts = worktree_branches(root)
   local list = {}
-  for _, v in pairs(byname) do list[#list + 1] = v end
+  for _, v in pairs(byname) do
+    v.wt = wts[v.name]
+    list[#list + 1] = v
+  end
   table.sort(list, function(a, b)
     if (a.name == cur) ~= (b.name == cur) then return a.name == cur end   -- current on top
     if a.date ~= b.date then return a.date > b.date end                   -- most recent first
@@ -45,22 +67,22 @@ local function branches(root)
   return list, cur
 end
 
-function M.switch(dir)
-  local root = repo_root(dir)
-  if not root then
-    vim.notify("git: not a repository under " .. dir, vim.log.levels.WARN)
-    return
-  end
+-- Floating branch picker over `branches(root)`. opts.title heads the float,
+-- opts.current is the name marked "*" and preselected (defaults to the checked-out
+-- branch), opts.on_choose(b) gets the picked { name, kind = "local"|"remote" }.
+function M.pick(root, opts)
   local list, cur = branches(root)
   if #list == 0 then
     vim.notify("git: no branches found", vim.log.levels.INFO)
     return
   end
+  local current = opts.current or cur
 
   local lines = {}
   for i, b in ipairs(list) do
-    local mark = (b.name == cur) and "* " or "  "
+    local mark = (b.name == current) and "* " or "  "
     local tag = b.kind == "remote" and "  (remote)" or ""
+    if b.wt then tag = tag .. "  [worktree: " .. vim.fn.fnamemodify(b.wt, ":t") .. "]" end
     lines[i] = string.format(" %s%s%s", mark, b.name, tag)
   end
 
@@ -70,7 +92,7 @@ function M.switch(dir)
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].modifiable = false
 
-  local title = " Switch branch — " .. vim.fn.fnamemodify(root, ":t") .. "  (Enter · / search · q) "
+  local title = " " .. opts.title .. " — " .. vim.fn.fnamemodify(root, ":t") .. "  (Enter · / search · q) "
   local width = vim.fn.strdisplaywidth(title)
   for _, l in ipairs(lines) do width = math.max(width, vim.fn.strdisplaywidth(l)) end
   width = math.min(width + 2, vim.o.columns - 4)
@@ -89,7 +111,7 @@ function M.switch(dir)
   })
   vim.wo[win].cursorline = true
   for i, b in ipairs(list) do
-    if b.name == cur then pcall(vim.api.nvim_win_set_cursor, win, { i, 0 }); break end
+    if b.name == current then pcall(vim.api.nvim_win_set_cursor, win, { i, 0 }); break end
   end
 
   local function close()
@@ -100,30 +122,7 @@ function M.switch(dir)
     local b = list[idx]
     if not b then return end
     close()
-    if b.name == cur then return end
-    local ok, out = git(root, { "checkout", b.name })
-    if not ok then
-      vim.notify("git checkout " .. b.name .. " failed:\n" .. table.concat(out, "\n"), vim.log.levels.ERROR)
-      return
-    end
-    local name = vim.fn.fnamemodify(root, ":t")
-    -- If the branch is remote-tracked, pull it up to the remote's latest
-    -- (fast-forward only, so local commits are never discarded).
-    local remote = remote_name()
-    local tracked = git(root, { "rev-parse", "--verify", "--quiet", remote .. "/" .. b.name })
-    if tracked then
-      git(root, { "fetch", remote, b.name })
-      local ff = git(root, { "merge", "--ff-only", remote .. "/" .. b.name })
-      if ff then
-        vim.notify(("git: %s → %s (up to date with %s)"):format(name, b.name, remote), vim.log.levels.INFO)
-      else
-        vim.notify(("git: %s → %s (diverged from %s — not pulled)"):format(name, b.name, remote),
-          vim.log.levels.WARN)
-      end
-    else
-      vim.notify(("git: %s → %s"):format(name, b.name), vim.log.levels.INFO)
-    end
-    pcall(function() require("nvim-tree.api").tree.reload() end)
+    opts.on_choose(b)
   end
 
   local function map(lhs, rhs)
@@ -135,6 +134,67 @@ function M.switch(dir)
   for i = 1, math.min(#list, 9) do
     map(tostring(i), function() choose(i) end)
   end
+end
+
+-- Check out branch `b` ({ name, kind } from pick) in `root` and, when it is
+-- remote-tracked, fast-forward it to the remote's latest (never discarding local
+-- commits). Picking the branch already checked out still freshens it: choosing it
+-- is a request for its latest, not only for a checkout. Returns true on success.
+--
+-- A branch checked out in another worktree (an agent's, typically) can't be
+-- checked out here; instead offer to jump to that worktree. opts.on_worktree(path)
+-- does the jump (default: re-root the tree and the tab's cwd there).
+function M.open_worktree(path)
+  vim.cmd.tcd(vim.fn.fnameescape(path))
+  pcall(function() require("nvim-tree.api").tree.change_root(path) end)
+  vim.notify("git: opened worktree " .. path, vim.log.levels.INFO)
+end
+
+function M.checkout(root, b, opts)
+  opts = opts or {}
+  local _, cur = branches(root)
+  if b.wt and b.name ~= cur then
+    local choice = vim.fn.confirm(
+      ("'%s' is checked out in worktree\n%s\n\ngit won't check it out twice."):format(b.name, b.wt),
+      "&Open that worktree\n&Cancel", 1)
+    if choice == 1 then (opts.on_worktree or M.open_worktree)(b.wt) end
+    return false
+  end
+  if b.name ~= cur then
+    local ok, out = git(root, { "checkout", b.name })
+    if not ok then
+      vim.notify("git checkout " .. b.name .. " failed:\n" .. table.concat(out, "\n"), vim.log.levels.ERROR)
+      return false
+    end
+  end
+  local name = vim.fn.fnamemodify(root, ":t")
+  local arrow = b.name ~= cur and (" → " .. b.name) or (": " .. b.name)
+  local remote = remote_name()
+  local tracked = git(root, { "rev-parse", "--verify", "--quiet", remote .. "/" .. b.name })
+  if tracked then
+    git(root, { "fetch", remote, b.name })
+    local ff = git(root, { "merge", "--ff-only", remote .. "/" .. b.name })
+    if ff then
+      vim.notify(("git: %s%s (up to date with %s)"):format(name, arrow, remote), vim.log.levels.INFO)
+    else
+      vim.notify(("git: %s%s (diverged from %s — not pulled)"):format(name, arrow, remote),
+        vim.log.levels.WARN)
+    end
+  else
+    vim.notify(("git: %s%s"):format(name, arrow), vim.log.levels.INFO)
+  end
+  pcall(vim.cmd, "checktime")   -- buffers open on files the checkout rewrote
+  pcall(function() require("nvim-tree.api").tree.reload() end)
+  return true
+end
+
+function M.switch(dir)
+  local root = repo_root(dir)
+  if not root then
+    vim.notify("git: not a repository under " .. dir, vim.log.levels.WARN)
+    return
+  end
+  M.pick(root, { title = "Switch branch", on_choose = function(b) M.checkout(root, b) end })
 end
 
 -- Freshen the local base branch (develop) from its remote WITHOUT switching to it.
