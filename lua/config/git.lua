@@ -6,8 +6,12 @@ local M = {}
 local settings = require("config.settings")
 
 -- Run git in `root`; returns ok, output lines.
+--
+-- core.quotepath=false: by default git prints any path with a non-ASCII byte
+-- C-quoted and octal-escaped ("\320\236..."), which is neither readable in a
+-- file list nor usable as a path for the next git call.
 function M.run(root, args)
-  local cmd = { "git", "-C", root }
+  local cmd = { "git", "-C", root, "-c", "core.quotepath=false" }
   vim.list_extend(cmd, args)
   local out = vim.fn.systemlist(cmd)
   return vim.v.shell_error == 0, out
