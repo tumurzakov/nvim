@@ -128,6 +128,17 @@ local function resolve_dest(sock, cb)
   end
 end
 
+-- `send-text --bracketed-paste` only exists in newer kitty (0.28+); older
+-- versions error out with "Unknown option". Probe once and cache the answer.
+local bracketed_paste
+local function has_bracketed_paste()
+  if bracketed_paste == nil then
+    local res = vim.system({ "kitty", "@", "send-text", "--help" }, { text = true }):wait()
+    bracketed_paste = ((res.stdout or "") .. (res.stderr or "")):find("bracketed%-paste") ~= nil
+  end
+  return bracketed_paste
+end
+
 -- Send raw text to the chosen kitty window. opts.submit = true appends Enter.
 function M.send(text, opts)
   opts = opts or {}
@@ -143,7 +154,8 @@ function M.send(text, opts)
     if not matcher then return end
     local payload = opts.submit and (text .. "\r") or text
     local cmd = { "kitty", "@", "--to", sock, "send-text",
-      "--match", matcher, "--stdin", "--bracketed-paste=auto" }
+      "--match", matcher, "--stdin" }
+    if has_bracketed_paste() then table.insert(cmd, "--bracketed-paste=auto") end
     vim.system(cmd, { stdin = payload }, vim.schedule_wrap(function(res)
       if res.code ~= 0 then
         vim.notify("kitty_drop: send failed: " .. (res.stderr or ""), vim.log.levels.ERROR)
